@@ -1,0 +1,122 @@
+# Real-Time Game Telemetry Pipeline (Apache Kafka)
+
+A streaming pipeline that simulates a live multiplayer game, ingests player
+telemetry through Kafka, computes real-time windowed analytics, detects
+cheaters, and displays everything on a live Grafana dashboard.
+
+```
+                        ┌──────────────────┐
+                        │  event_producer  │  simulated game (500 players,
+                        └────────┬─────────┘  spiky traffic, 2% cheaters,
+                                 │             0.5% malformed events)
+             keyed by player_id  │
+        ┌──────────┬─────────────┼──────────────┐
+        ▼          ▼             ▼              ▼
+   player-events  purchases   matches         chat          (Kafka topics)
+        │          │             │              │
+        ├──────────┴──────┬──────┴──────────────┘
+        │                 ▼
+        │        ┌────────────────┐   malformed →  dead-letter
+        │        │   aggregator   │───────────────────────────►
+        │        │ (60s tumbling  │
+        │        │    windows)    │──► Postgres: metrics_minute
+        │        └────────────────┘
+        ▼
+ ┌───────────────┐        ┌─────────────┐
+ │ cheat_detector│──────► │cheat-alerts │──► alert_sink ──► Postgres
+ │(sliding window│        │   (topic)   │
+ │  per player)  │        └─────────────┘
+ └───────────────┘
+                                Grafana ◄── Postgres (auto-provisioned)
+```
+
+## Stack
+
+- **Apache Kafka 3.7** (KRaft mode — no ZooKeeper)
+- **Python** producers/consumers (`kafka-python-ng`)
+- **PostgreSQL 16** as the analytics sink
+- **Grafana 10** with an auto-provisioned live dashboard
+
+## Quick start
+
+Requires Docker + Docker Compose.
+
+```bash
+docker compose up --build
+```
+
+Wait ~1 minute for the first window to flush, then open:
+
+- **Grafana dashboard**: http://localhost:3000 → "Game Telemetry - Live"
+  (login admin/admin, or view anonymously)
+
+## What's happening
+
+| Service          | Role |
+|------------------|------|
+| `producer`       | Simulates 500 players emitting joins, kills, purchases, matches, chat. Traffic follows a sine wave (full cycle every 10 min) so the dashboard shows peaks/troughs. 2% of players are cheaters; ~0.5% of messages are intentionally corrupted. |
+| `aggregator`     | Consumes all four topics, computes 60s tumbling-window metrics (active players, revenue, K/D, toxicity, malformed count), writes one row per window to Postgres. Malformed messages go to the `dead-letter` topic. |
+| `cheat-detector` | Per-player sliding window: flags >15 kills/minute or >80% headshot rate over the last 20 kills. Emits to `cheat-alerts`. |
+| `alert-sink`     | Persists `cheat-alerts` into Postgres for the dashboard table. |
+
+## Key Kafka concepts demonstrated
+
+- **Partitioning by key**: events are keyed by `player_id`, so each player's
+  events are totally ordered on one partition. The cheat detector relies on
+  this — add more instances to the `cheat-detector` consumer group and Kafka
+  rebalances partitions across them with per-player state still correct.
+- **Consumer groups**: `aggregator`, `cheat-detector`, and `alert-sink` are
+  independent groups, each reading the same topics at their own pace.
+- **Tumbling vs sliding windows**: the aggregator uses tumbling 60s windows;
+  the cheat detector uses a per-key sliding 60s window.
+- **Dead-letter queue**: malformed messages are routed to `dead-letter`
+  instead of crashing the consumer, with the source topic in a header.
+- **Decoupled fan-out**: `cheat-alerts` is a clean integration point — a ban
+  service or Discord bot could subscribe without touching the detector.
+
+## Poke around
+
+```bash
+# Watch raw events
+docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:19092 --topic player-events
+
+# Watch cheat alerts
+docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:19092 --topic cheat-alerts
+
+# Inspect the dead-letter queue
+docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:19092 --topic dead-letter --from-beginning
+
+# Query metrics directly
+docker exec -it postgres psql -U telemetry -d game_analytics \
+  -c "SELECT window_start, active_players, kills, revenue_usd, toxic_messages FROM metrics_minute ORDER BY window_start DESC LIMIT 10;"
+
+# Consumer group lag
+docker exec -it kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+  --bootstrap-server localhost:19092 --describe --group aggregator
+```
+
+## Tuning
+
+Environment variables in `docker-compose.yml`:
+
+- `EVENTS_PER_SECOND` (producer) — base event rate (default 50)
+- `NUM_PLAYERS` (producer) — simulated player pool (default 500)
+- `WINDOW_SECONDS` (aggregator) — tumbling window size (default 60)
+- `MAX_KILLS_PER_MINUTE` (cheat-detector) — alert threshold (default 15)
+
+## Extension ideas
+
+- Swap the hand-rolled aggregator for **ksqlDB** or **Kafka Streams** (Java)
+- Add **Schema Registry** with Avro instead of raw JSON
+- Archive raw topics to S3/parquet with **Kafka Connect** for batch analysis
+- Replace keyword toxicity filtering with a small ML model consumer
+- Add exactly-once semantics (idempotent producer + transactional writes)
+
+## Teardown
+
+```bash
+docker compose down -v
+```

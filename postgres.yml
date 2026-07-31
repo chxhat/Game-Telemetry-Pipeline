@@ -1,0 +1,99 @@
+"""
+Cheat detector (anomaly detection stream).
+
+Consumes: player-events
+Produces: cheat-alerts
+
+Maintains a 60-second sliding window of kill timestamps per player.
+If a player exceeds MAX_KILLS_PER_MINUTE, or their headshot rate over the
+last 20 kills exceeds 80%, an alert is emitted to the `cheat-alerts` topic.
+
+State is in-memory per consumer instance. Because the producer keys events
+by player_id, all of one player's events land on the same partition —
+so this scales horizontally: add more instances to the same consumer group
+and each instance sees complete per-player streams for its partitions.
+"""
+
+import json
+import os
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+
+from kafka import KafkaConsumer, KafkaProducer
+
+BOOTSTRAP = os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092")
+MAX_KILLS_PER_MINUTE = int(os.environ.get("MAX_KILLS_PER_MINUTE", "15"))
+HEADSHOT_WINDOW = 20
+HEADSHOT_THRESHOLD = 0.8
+ALERT_COOLDOWN_SEC = 120  # don't spam alerts for the same player
+
+
+def main():
+    consumer = KafkaConsumer(
+        "player-events",
+        bootstrap_servers=BOOTSTRAP,
+        group_id="cheat-detector",
+        auto_offset_reset="latest",
+    )
+    producer = KafkaProducer(
+        bootstrap_servers=BOOTSTRAP,
+        key_serializer=lambda k: k.encode("utf-8"),
+        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+    )
+
+    kill_times = defaultdict(deque)      # player_id -> deque[timestamps]
+    recent_headshots = defaultdict(deque)  # player_id -> deque[bool]
+    last_alert = {}                      # player_id -> last alert time
+
+    print(f"Cheat detector running: >{MAX_KILLS_PER_MINUTE} kills/min "
+          f"or >{HEADSHOT_THRESHOLD:.0%} headshots over last {HEADSHOT_WINDOW} kills")
+
+    for msg in consumer:
+        try:
+            ev = json.loads(msg.value)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue  # aggregator handles DLQ; skip here
+
+        if ev.get("event_type") != "kill":
+            continue
+
+        pid = ev.get("player_id")
+        if not pid:
+            continue
+
+        now = time.time()
+
+        kt = kill_times[pid]
+        kt.append(now)
+        while kt and now - kt[0] > 60:
+            kt.popleft()
+
+        hs = recent_headshots[pid]
+        hs.append(bool(ev.get("headshot")))
+        if len(hs) > HEADSHOT_WINDOW:
+            hs.popleft()
+
+        reasons = []
+        if len(kt) > MAX_KILLS_PER_MINUTE:
+            reasons.append(f"kill_rate:{len(kt)}/min")
+        if len(hs) == HEADSHOT_WINDOW:
+            rate = sum(hs) / HEADSHOT_WINDOW
+            if rate > HEADSHOT_THRESHOLD:
+                reasons.append(f"headshot_rate:{rate:.0%}")
+
+        if reasons and now - last_alert.get(pid, 0) > ALERT_COOLDOWN_SEC:
+            last_alert[pid] = now
+            alert = {
+                "player_id": pid,
+                "region": ev.get("region"),
+                "reasons": reasons,
+                "kills_last_minute": len(kt),
+                "detected_at": datetime.now(timezone.utc).isoformat(),
+            }
+            producer.send("cheat-alerts", key=pid, value=alert)
+            print(f"ALERT {pid}: {', '.join(reasons)}")
+
+
+if __name__ == "__main__":
+    main()

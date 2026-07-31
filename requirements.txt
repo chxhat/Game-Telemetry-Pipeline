@@ -1,0 +1,30 @@
+CREATE TABLE IF NOT EXISTS metrics_minute (
+    id                      BIGSERIAL PRIMARY KEY,
+    window_start            TIMESTAMPTZ NOT NULL,
+    active_players          INT NOT NULL,
+    kills                   INT NOT NULL,
+    deaths                  INT NOT NULL,
+    headshot_rate           NUMERIC(5,4) NOT NULL DEFAULT 0,
+    revenue_usd             NUMERIC(12,2) NOT NULL DEFAULT 0,
+    purchases               INT NOT NULL DEFAULT 0,
+    matches                 INT NOT NULL DEFAULT 0,
+    avg_match_duration_sec  NUMERIC(10,2),
+    chat_messages           INT NOT NULL DEFAULT 0,
+    toxic_messages          INT NOT NULL DEFAULT 0,
+    malformed_events        INT NOT NULL DEFAULT 0,
+    events_total            INT NOT NULL DEFAULT 0,
+    top_region              TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_window ON metrics_minute (window_start DESC);
+
+CREATE TABLE IF NOT EXISTS cheat_alerts (
+    id                  BIGSERIAL PRIMARY KEY,
+    player_id           TEXT NOT NULL,
+    region              TEXT,
+    reasons             TEXT,
+    kills_last_minute   INT,
+    detected_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_time ON cheat_alerts (detected_at DESC);
